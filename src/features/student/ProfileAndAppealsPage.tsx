@@ -35,7 +35,7 @@ export function ProfileAndAppealsPage() {
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white">{profile?.full_name}</h2>
-            <p className="text-xs text-slate-500">{profile?.email}</p>
+            <p className="text-xs text-slate-500">{profile?.username ? `@${profile.username}` : profile?.email}</p>
           </div>
           <Badge tone="emerald">
             <ShieldCheck className="h-3 w-3" /> Active Student

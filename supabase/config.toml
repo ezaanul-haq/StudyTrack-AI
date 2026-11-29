@@ -27,6 +27,9 @@ file_size_limit = "15MiB"
 [functions.process-submission]
 verify_jwt = true
 
+[functions.register-student]
+verify_jwt = false
+
 [functions.admin-actions]
 verify_jwt = true
 

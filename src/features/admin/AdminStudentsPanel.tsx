@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { UserPlus, Power, Eye, X, BookOpen } from 'lucide-react';
+import { UserPlus, Power, Eye, X, BookOpen, KeyRound, Check } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { Badge, Card, formatMinutes } from '../../components/ui';
 import type { CurriculumType, Profile, StudentQuestion, Subject } from '../../types/database';
@@ -26,9 +26,13 @@ export function AdminStudentsPanel() {
   const [selectedSubjects, setSelectedSubjects] = useState<Set<string>>(new Set());
   const [savingSubjects, setSavingSubjects] = useState(false);
 
+  // Registration
+  const [regMode, setRegMode] = useState<'closed' | 'approval' | 'open'>('closed');
+  const [pendingEdits, setPendingEdits] = useState<Record<string, { class_level: number; curriculum: CurriculumType }>>({});
+
   const [form, setForm] = useState({
     full_name: '',
-    email: '',
+    username: '',
     password: '',
     class_level: 10,
     curriculum: 'ncert' as CurriculumType,
@@ -60,6 +64,10 @@ export function AdminStudentsPanel() {
       map.set(r.student_id, set);
     }
     setEnrollMap(map);
+
+    const { data: modeRow } = await supabase.from('system_settings').select('value').eq('key', 'registration_mode').maybeSingle();
+    const v = modeRow?.value;
+    setRegMode(v === 'approval' || v === 'open' ? v : 'closed');
     setLoading(false);
   }, []);
 
@@ -88,11 +96,64 @@ export function AdminStudentsPanel() {
     }
     setMsg('Student account created successfully.');
     setShowCreate(false);
-    setForm({ ...form, full_name: '', email: '', password: '' });
+    setForm({ ...form, full_name: '', username: '', password: '' });
     loadStudents();
   };
 
+  const changeRegMode = async (mode: 'closed' | 'approval' | 'open') => {
+    setMsg(null);
+    const { error } = await supabase.from('system_settings').upsert({ key: 'registration_mode', value: mode });
+    if (error) {
+      setMsg(`Could not change registration mode: ${error.message}`);
+      return;
+    }
+    setRegMode(mode);
+    setMsg(
+      mode === 'closed'
+        ? 'Registration is now closed.'
+        : mode === 'approval'
+          ? 'Students can register, but you must approve each account.'
+          : 'Students can register and start immediately.'
+    );
+  };
+
+  const reviewRegistration = async (st: Profile, approve: boolean) => {
+    setMsg(null);
+    const edit = pendingEdits[st.id];
+    const { data, error } = await supabase.functions.invoke('admin-actions', {
+      body: {
+        action: approve ? 'approve_registration' : 'reject_registration',
+        student_id: st.id,
+        ...(approve && edit ? { class_level: edit.class_level, curriculum: edit.curriculum } : {}),
+      },
+    });
+    if (error || data?.error) {
+      setMsg(data?.error || error?.message || 'Action failed');
+      return;
+    }
+    setMsg(approve ? `${st.full_name} approved.` : `${st.full_name} rejected.`);
+    loadStudents();
+  };
+
+  const resetPassword = async (st: Profile) => {
+    const pw = window.prompt(`New temporary password for ${st.full_name} (8-72 characters).\nThey must choose a new one at next sign-in.`);
+    if (!pw) return;
+    const { data, error } = await supabase.functions.invoke('admin-actions', {
+      body: { action: 'reset_student_password', student_id: st.id, new_password: pw },
+    });
+    if (error || data?.error) {
+      setMsg(data?.error || error?.message || 'Password reset failed');
+      return;
+    }
+    setMsg(`Password reset for ${st.full_name}. Share the temporary password with them privately.`);
+  };
+
   const toggleActive = async (st: Profile) => {
+    // Activating someone who is still pending or rejected counts as approving their registration.
+    if (!st.is_active && st.approval_status !== 'approved') {
+      await reviewRegistration(st, true);
+      return;
+    }
     await supabase.functions.invoke('admin-actions', {
       body: {
         action: 'update_student_profile',
@@ -218,12 +279,14 @@ export function AdminStudentsPanel() {
               />
             </div>
             <div>
-              <label className="mb-1 block font-medium">Email</label>
+              <label className="mb-1 block font-medium">Username</label>
               <input
-                type="email"
                 required
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                autoCapitalize="none"
+                pattern="[a-z0-9_.]{3,20}"
+                title="3-20 characters: lowercase letters, numbers, dot or underscore"
+                value={form.username}
+                onChange={(e) => setForm({ ...form, username: e.target.value.toLowerCase() })}
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2"
               />
             </div>
@@ -316,6 +379,84 @@ export function AdminStudentsPanel() {
         </Card>
       )}
 
+      <Card className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div>
+          <p className="font-semibold">Student registration</p>
+          <p className="text-[11px] text-slate-500">Controls the “Create an account” option on the sign-in page.</p>
+        </div>
+        <select
+          value={regMode}
+          onChange={(e) => changeRegMode(e.target.value as 'closed' | 'approval' | 'open')}
+          className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2"
+        >
+          <option value="closed">Closed (admin creates accounts)</option>
+          <option value="approval">Open, admin approves each account</option>
+          <option value="open">Open, instant access (no approval)</option>
+        </select>
+      </Card>
+
+      {students.some((st) => st.role === 'student' && st.approval_status === 'pending') && (
+        <Card className="p-4 space-y-3 border-amber-300 dark:border-amber-800">
+          <p className="text-sm font-bold">Pending registrations</p>
+          {students
+            .filter((st) => st.role === 'student' && st.approval_status === 'pending')
+            .map((st) => {
+              const edit = pendingEdits[st.id] || { class_level: st.class_level ?? 10, curriculum: st.curriculum };
+              const setEdit = (next: Partial<{ class_level: number; curriculum: CurriculumType }>) => {
+                const merged = { ...edit, ...next };
+                if (merged.class_level <= 10) merged.curriculum = 'ncert';
+                else if (merged.curriculum === 'ncert') merged.curriculum = 'school';
+                setPendingEdits((prev) => ({ ...prev, [st.id]: merged }));
+              };
+              return (
+                <div key={st.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-slate-900 p-3 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-semibold truncate">{st.full_name}</p>
+                    <p className="text-[11px] text-slate-500">@{st.username ?? st.email} · registered {new Date(st.created_at).toLocaleDateString()}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={edit.class_level}
+                      onChange={(e) => setEdit({ class_level: Number(e.target.value) })}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                    >
+                      {[6, 7, 8, 9, 10, 11, 12].map((c) => (
+                        <option key={c} value={c}>Class {c}</option>
+                      ))}
+                    </select>
+                    {edit.class_level <= 10 ? (
+                      <span className="rounded-lg bg-slate-100 dark:bg-slate-800 px-2 py-1.5 text-slate-500">NCERT</span>
+                    ) : (
+                      <select
+                        value={edit.curriculum}
+                        onChange={(e) => setEdit({ curriculum: e.target.value as CurriculumType })}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                      >
+                        <option value="school">School</option>
+                        <option value="jee">JEE</option>
+                        <option value="neet">NEET</option>
+                        <option value="other">Other</option>
+                      </select>
+                    )}
+                    <button
+                      onClick={() => reviewRegistration(st, true)}
+                      className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white"
+                    >
+                      <Check className="h-3.5 w-3.5" /> Approve
+                    </button>
+                    <button
+                      onClick={() => reviewRegistration(st, false)}
+                      className="rounded-lg border border-rose-300 dark:border-rose-800 px-3 py-1.5 font-semibold text-rose-600"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+        </Card>
+      )}
+
       {loading ? (
         <Card className="p-4 text-xs text-slate-500">Loading accounts...</Card>
       ) : (
@@ -325,11 +466,29 @@ export function AdminStudentsPanel() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <p className="truncate text-sm font-bold">{st.full_name}</p>
-                  <Badge tone={st.role === 'admin' ? 'indigo' : st.is_active ? 'emerald' : 'rose'}>
-                    {st.role === 'admin' ? 'Admin' : st.is_active ? 'Active' : 'Inactive'}
+                  <Badge
+                    tone={
+                      st.role === 'admin'
+                        ? 'indigo'
+                        : st.approval_status === 'pending'
+                          ? 'amber'
+                          : st.is_active
+                            ? 'emerald'
+                            : 'rose'
+                    }
+                  >
+                    {st.role === 'admin'
+                      ? 'Admin'
+                      : st.approval_status === 'pending'
+                        ? 'Pending'
+                        : st.approval_status === 'rejected'
+                          ? 'Rejected'
+                          : st.is_active
+                            ? 'Active'
+                            : 'Inactive'}
                   </Badge>
                 </div>
-                <p className="text-[11px] text-slate-500 truncate">{st.email}</p>
+                <p className="text-[11px] text-slate-500 truncate">{st.username ? `@${st.username}` : st.email}</p>
                 <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
                   {st.class_level ? `Class ${st.class_level} • ${st.curriculum.toUpperCase()}` : 'No class assigned'}
                   {st.secondary_school_tracking ? ' + School' : ''}
@@ -344,6 +503,13 @@ export function AdminStudentsPanel() {
               </div>
               {st.role === 'student' && (
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => resetPassword(st)}
+                    title="Reset password"
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                  </button>
                   <button
                     onClick={() => openSubjects(st)}
                     title="Assign subjects"

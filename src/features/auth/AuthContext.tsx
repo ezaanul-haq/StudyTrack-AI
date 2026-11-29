@@ -9,7 +9,7 @@ interface AuthContextValue {
   loading: boolean;
   configured: boolean;
   error: string | null;
-  signIn: (email: string, password: string) => Promise<{ error: string | null }>;
+  signIn: (identifier: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -77,10 +77,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [loadProfile]);
 
-  const signIn = async (email: string, password: string) => {
+  const signIn = async (identifier: string, password: string) => {
     setError(null);
+    // Students sign in with a username; admins can still use an email address.
+    const { data: resolved, error: rpcErr } = await supabase.rpc('resolve_login_identifier', {
+      p_identifier: identifier.trim(),
+    });
+    let loginEmail: string | null = typeof resolved === 'string' && resolved ? resolved : null;
+    // If the lookup function is unavailable, still let an email address sign in directly.
+    if (rpcErr && identifier.includes('@')) loginEmail = identifier.trim();
+    if (!loginEmail) {
+      return { error: 'Invalid login credentials' };
+    }
     const { error: authErr } = await supabase.auth.signInWithPassword({
-      email: email.trim(),
+      email: loginEmail,
       password,
     });
     if (authErr) return { error: authErr.message };

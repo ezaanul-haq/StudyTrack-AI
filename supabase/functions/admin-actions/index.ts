@@ -2,6 +2,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import { corsHeaders, jsonResponse } from '../_shared/cors.ts';
 import { computeQuestionCreditMinutes, type BenchmarkRule, type DedupStatus, type DifficultyLevel, type SolutionStatus } from '../_shared/dedupAndTime.ts';
 import { recomputeLeaderboardsForDate, recomputeStudentProgressAndStats } from '../_shared/statsAndLeaderboard.ts';
+import { normalizeUsername, usernameToEmail, validateUsername } from '../_shared/username.ts';
+import { ensureDefaultWeeklyTarget } from '../_shared/studentSetup.ts';
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -34,7 +36,8 @@ Deno.serve(async (req) => {
     const action = String(body.action || '');
 
     if (action === 'create_student') {
-      const email = String(body.email || '').trim().toLowerCase();
+      let email = String(body.email || '').trim().toLowerCase();
+      const username = normalizeUsername(body.username);
       const password = String(body.password || '');
       const fullName = String(body.full_name || '').trim();
       const classLevel = Number(body.class_level);
@@ -42,15 +45,24 @@ Deno.serve(async (req) => {
       const secondarySchool = Boolean(body.secondary_school_tracking);
       const role = body.role === 'admin' ? 'admin' : 'student';
 
-      if (!email || password.length < 8 || !fullName || classLevel < 6 || classLevel > 12) {
-        return jsonResponse({ error: 'Invalid student account fields (password >= 8 chars, class 6-12)' }, 400);
+      // Students sign in with a username (no real email). Admin accounts still use an email.
+      if (role === 'student') {
+        const usernameError = validateUsername(username);
+        if (usernameError) return jsonResponse({ error: usernameError }, 400);
+        const { data: taken } = await adminClient.from('profiles').select('id').eq('username', username).maybeSingle();
+        if (taken) return jsonResponse({ error: 'That username is already taken.' }, 409);
+        email = usernameToEmail(username);
+      }
+
+      if (!email || password.length < 8 || password.length > 72 || !fullName || classLevel < 6 || classLevel > 12) {
+        return jsonResponse({ error: 'Invalid account fields (password 8-72 chars, class 6-12, username or email required)' }, 400);
       }
 
       const { data: createdAuth, error: createErr } = await adminClient.auth.admin.createUser({
         email,
         password,
         email_confirm: true,
-        user_metadata: { full_name: fullName },
+        user_metadata: { full_name: fullName, ...(role === 'student' ? { username } : {}) },
       });
 
       if (createErr || !createdAuth.user) {
@@ -63,6 +75,8 @@ Deno.serve(async (req) => {
         .upsert({
           id: userId,
           email,
+          username: role === 'student' ? username : null,
+          approval_status: 'approved',
           full_name: fullName,
           role,
           is_active: true,
@@ -100,7 +114,7 @@ Deno.serve(async (req) => {
         action_type: 'create_account',
         target_table: 'profiles',
         target_id: userId,
-        after_state: { email, full_name: fullName, role, class_level: classLevel, curriculum },
+        after_state: { email, username: role === 'student' ? username : null, full_name: fullName, role, class_level: classLevel, curriculum },
         reason: 'Admin created invitation-controlled account',
       });
 
@@ -323,6 +337,72 @@ Deno.serve(async (req) => {
         before_state: appeal,
         after_state: { status, admin_notes: adminNotes },
         reason: adminNotes || `Appeal ${status}`,
+      });
+
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === 'approve_registration' || action === 'reject_registration') {
+      const targetId = String(body.student_id || '');
+      const { data: before } = await adminClient.from('profiles').select('*').eq('id', targetId).single();
+      if (!before || before.role !== 'student') return jsonResponse({ error: 'Student not found' }, 404);
+
+      const approve = action === 'approve_registration';
+      const updates: Record<string, unknown> = approve
+        ? { is_active: true, approval_status: 'approved' }
+        : { is_active: false, approval_status: 'rejected' };
+
+      if (approve) {
+        if (body.class_level) updates.class_level = Number(body.class_level);
+        if (body.curriculum) updates.curriculum = String(body.curriculum);
+        if (typeof body.secondary_school_tracking === 'boolean') {
+          updates.secondary_school_tracking = body.secondary_school_tracking;
+        }
+      }
+
+      const { data: after, error: upErr } = await adminClient
+        .from('profiles')
+        .update(updates)
+        .eq('id', targetId)
+        .select('*')
+        .single();
+      if (upErr) return jsonResponse({ error: upErr.message }, 400);
+
+      if (approve) await ensureDefaultWeeklyTarget(adminClient, targetId, actor.id);
+
+      await adminClient.from('audit_logs').insert({
+        actor_id: actor.id,
+        action_type: approve ? 'approve_registration' : 'reject_registration',
+        target_table: 'profiles',
+        target_id: targetId,
+        before_state: before,
+        after_state: after,
+        reason: String(body.reason || (approve ? 'Registration approved' : 'Registration rejected')),
+      });
+
+      return jsonResponse({ profile: after });
+    }
+
+    if (action === 'reset_student_password') {
+      const targetId = String(body.student_id || '');
+      const newPassword = String(body.new_password || '');
+      if (newPassword.length < 8 || newPassword.length > 72) {
+        return jsonResponse({ error: 'Password must be 8-72 characters.' }, 400);
+      }
+      const { data: target } = await adminClient.from('profiles').select('id, role').eq('id', targetId).single();
+      if (!target || target.role !== 'student') return jsonResponse({ error: 'Student not found' }, 404);
+
+      const { error: pwErr } = await adminClient.auth.admin.updateUserById(targetId, { password: newPassword });
+      if (pwErr) return jsonResponse({ error: pwErr.message }, 400);
+
+      await adminClient.from('profiles').update({ must_change_password: true }).eq('id', targetId);
+
+      await adminClient.from('audit_logs').insert({
+        actor_id: actor.id,
+        action_type: 'reset_student_password',
+        target_table: 'profiles',
+        target_id: targetId,
+        reason: 'Admin reset the password (student must choose a new one at next sign-in)',
       });
 
       return jsonResponse({ ok: true });

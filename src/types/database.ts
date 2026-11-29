@@ -9,9 +9,13 @@ export type AppealStatus = 'pending' | 'approved' | 'rejected';
 export type PeriodType = 'daily' | 'weekly' | 'monthly' | 'all_time';
 export type LectureCompletionStatus = 'completed' | 'in_progress' | 'unclear';
 
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
+
 export interface Profile {
   id: string;
   email: string;
+  username: string | null;
+  approval_status: ApprovalStatus;
   full_name: string;
   role: UserRole;
   is_active: boolean;
